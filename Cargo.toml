@@ -1,0 +1,21 @@
+[package]
+name = "alcohol-recovery-tracker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A private desktop app that estimates how each part of your body is recovering from alcohol."
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+eframe = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe"] }
+tempfile = "3"
+
+# Skip dependency debug info: much faster test builds and links.
+[profile.dev.package."*"]
+debug = false
