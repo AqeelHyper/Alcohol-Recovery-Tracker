@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A private desktop app that estimates how each part of your body is recovering from alcohol."
+# Not a library for crates.io. This also keeps the app out of its own licence list.
+publish = false
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
