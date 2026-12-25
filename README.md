@@ -62,7 +62,7 @@ To run the tests:
 cargo test
 ```
 
-Every push is tested and packaged on Windows, macOS and Linux. To publish a release, change `version` in `Cargo.toml`, then push a matching tag such as `v0.2.0`.
+Every push is tested and packaged on Windows, macOS and Linux. To publish a release, change `version` in `Cargo.toml` on `main`, open [Build and publish](https://github.com/AqeelHyper/Alcohol-Recovery-Tracker/actions/workflows/build.yml) and press **Run workflow**. It repeats every check before anything goes public.
 
 | File | Contents |
 |---|---|

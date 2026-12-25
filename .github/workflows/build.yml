@@ -1,18 +1,23 @@
 # Every branch push is tested and packaged on Windows, macOS and Linux.
-# Pushing a tag such as v0.1.0 also publishes the packages as a release.
-name: Build
+#
+# To publish a release, open this workflow on GitHub's Actions page and press
+# "Run workflow" on main. It repeats every check, then publishes the version in
+# Cargo.toml. Pushing a tag such as v0.1.0 does the same.
+name: Build and publish
 
 on:
   push:
     branches: ["**"]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  # A push to main must not cancel a release that is being published from it.
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type != 'tag' }}
 
 defaults:
   run:
@@ -39,14 +44,9 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
           rustup default "$RUST_VERSION"
       - run: cargo fmt --check
-      - name: Tag matches the version in Cargo.toml
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
-            exit 1
-          fi
+      - name: This version can be released
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        run: packaging/check-release.sh
       - name: Collect library licences
         run: |
           name="cargo-about-$ABOUT_VERSION-x86_64-unknown-linux-musl"
@@ -77,7 +77,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -115,7 +115,7 @@ jobs:
           rustup default "$RUST_VERSION"
           rustup target add $TARGETS
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
       - name: Build
         run: cargo build --release --locked $(printf -- '--target %s ' $TARGETS)
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -205,7 +205,7 @@ jobs:
 
   publish:
     name: Publish release
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: [check, test, package, launch]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -226,6 +226,8 @@ jobs:
         run: |
           (cd dist && sha256sum Alcohol-Recovery-Tracker-* | tee SHA256SUMS.txt)
           test "$(wc -l < dist/SHA256SUMS.txt)" -eq 3
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-            --title "Alcohol Recovery Tracker ${GITHUB_REF_NAME#v}" \
+          version=$(packaging/version.sh)
+          # Creates the tag on this commit, unless a pushed tag started the run.
+          gh release create "v$version" dist/* --target "$GITHUB_SHA" \
+            --title "Alcohol Recovery Tracker $version" \
             --notes-file packaging/release-notes.md

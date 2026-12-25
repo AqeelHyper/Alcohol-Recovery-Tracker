@@ -34,7 +34,7 @@ case "$1" in
       "target/aarch64-apple-darwin/release/$binary" \
       "target/x86_64-apple-darwin/release/$binary"
     lipo "$app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
-    version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+    version=$(packaging/version.sh)
     sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
     plutil -lint "$app/Contents/Info.plist"
     copy_licences "$app/Contents/Resources"
