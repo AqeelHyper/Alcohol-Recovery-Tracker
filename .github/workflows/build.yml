@@ -1,0 +1,231 @@
+# Every branch push is tested and packaged on Windows, macOS and Linux.
+# Pushing a tag such as v0.1.0 also publishes the packages as a release.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, version and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ABOUT_VERSION: "0.9.3"
+      ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
+      - run: cargo fmt --check
+      - name: Tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+      - name: Collect library licences
+        run: |
+          name="cargo-about-$ABOUT_VERSION-x86_64-unknown-linux-musl"
+          curl -sSfL -o about.tar.gz "https://github.com/EmbarkStudios/cargo-about/releases/download/$ABOUT_VERSION/$name.tar.gz"
+          echo "$ABOUT_SHA256  about.tar.gz" | sha256sum --check
+          tar -xzf about.tar.gz
+          "./$name/cargo-about" generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26, macos-26-intel, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  package:
+    name: Package (${{ matrix.name }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-2025
+            targets: x86_64-pc-windows-msvc
+          - name: macos
+            os: macos-26
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: linux-x64
+            # The oldest image available, so the app also runs on older systems.
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+    env:
+      TARGETS: ${{ matrix.targets }}
+      # No separate Visual C++ download needed.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add $TARGETS
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+      - name: Build
+        run: cargo build --release --locked $(printf -- '--target %s ' $TARGETS)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - name: Package
+        run: packaging/package.sh "${{ matrix.name }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  launch:
+    # Opens each download on a machine that did not build it.
+    name: Launch (${{ matrix.os }})
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, package: windows-x64 }
+          - { os: macos-26, package: macos }
+          - { os: macos-26-intel, package: macos }
+          - { os: ubuntu-22.04, package: linux-x64 }
+          - { os: ubuntu-24.04, package: linux-x64 }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ matrix.package }}
+      - name: Open on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive Alcohol-Recovery-Tracker-windows-x64.zip app
+          $exe = (Get-ChildItem app -Recurse -Filter *.exe).FullName
+          $app = Start-Process $exe -PassThru -RedirectStandardError launch.log
+          Start-Sleep 10
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          try {
+            $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+            [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $image.Save("$PWD\screenshot.png")
+          } catch { Write-Output "::warning::No screenshot: $_" }
+          Get-Content launch.log
+          $app.Refresh()
+          if ($app.HasExited) { throw "The app closed with code $($app.ExitCode)" }
+          if ($app.MainWindowHandle -eq 0) { throw "The app opened no window" }
+          Stop-Process $app
+      - name: Open on macOS
+        if: runner.os == 'macOS'
+        run: |
+          ditto -x -k Alcohol-Recovery-Tracker-macos.zip app
+          app="app/Alcohol Recovery Tracker.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          touch launch.log
+          open -n --stderr "$PWD/launch.log" "$app"
+          sleep 10
+          screencapture -x screenshot.png || echo "::warning::No screenshot"
+          cat launch.log
+          pgrep -fl "Contents/MacOS/alcohol-recovery-tracker"
+          pkill -f "Contents/MacOS/alcohol-recovery-tracker"
+      - name: Open on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy xvfb imagemagick libxkbcommon-x11-0 mesa-vulkan-drivers
+          tar -xzf Alcohol-Recovery-Tracker-linux-x64.tar.gz
+          xvfb-run -a -s "-screen 0 1080x740x24" bash -c '
+            ./alcohol-recovery-tracker/alcohol-recovery-tracker 2> launch.log &
+            app=$!
+            sleep 10
+            import -window root screenshot.png
+            cat launch.log
+            kill "$app"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: launch-${{ matrix.os }}
+          path: |
+            screenshot.png
+            launch.log
+
+  publish:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: [check, test, package, launch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum Alcohol-Recovery-Tracker-* | tee SHA256SUMS.txt)
+          test "$(wc -l < dist/SHA256SUMS.txt)" -eq 3
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "Alcohol Recovery Tracker ${GITHUB_REF_NAME#v}" \
+            --notes-file packaging/release-notes.md

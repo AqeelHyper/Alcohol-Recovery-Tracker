@@ -11,21 +11,25 @@ A desktop app, written in Rust, that estimates how far each part of your body ha
 - **History:** every entry and what it changed. Delete mistakes and the recovery is worked out again.
 - **Units:** UK units (8 g of alcohol) or US standard drinks (14 g). Switching never changes what you logged.
 
-## Run it
+## Download
 
-Install [Rust](https://rustup.rs) 1.95 or newer, then:
+| Your computer | File |
+|---|---|
+| Windows 10 or 11 | [Alcohol-Recovery-Tracker-windows-x64.zip](https://github.com/AqeelHyper/Alcohol-Recovery-Tracker/releases/latest/download/Alcohol-Recovery-Tracker-windows-x64.zip) |
+| Mac, Apple or Intel | [Alcohol-Recovery-Tracker-macos.zip](https://github.com/AqeelHyper/Alcohol-Recovery-Tracker/releases/latest/download/Alcohol-Recovery-Tracker-macos.zip) |
+| Linux, 64-bit | [Alcohol-Recovery-Tracker-linux-x64.tar.gz](https://github.com/AqeelHyper/Alcohol-Recovery-Tracker/releases/latest/download/Alcohol-Recovery-Tracker-linux-x64.tar.gz) |
 
-```bash
-cargo run --release
-```
+The app is not signed with a paid developer certificate, so your computer will warn you the first time:
 
-It is tested on Linux. Windows and macOS should work from the same code but have not been tested.
-
-On Linux the app needs a working graphics driver and one library that a minimal system may lack. On Debian or Ubuntu:
+- **Windows:** unzip it and open the app. If a blue "Windows protected your PC" box appears, choose **More info**, then **Run anyway**.
+- **Mac:** unzip it and try to open the app. When it is blocked, go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
+- **Linux:** unpack it and run `alcohol-recovery-tracker`. It needs Ubuntu 22.04 or newer, or a similar system, with a working graphics driver. On Ubuntu or Debian you may first need:
 
 ```bash
 sudo apt install libxkbcommon-x11-0 mesa-vulkan-drivers
 ```
+
+Only do this for a copy from [this project's release page](https://github.com/AqeelHyper/Alcohol-Recovery-Tracker/releases/latest), which also lists checksums.
 
 ## How the estimate works
 
@@ -46,9 +50,19 @@ There is no account and the app itself never connects to the internet. Clicking 
 
 ## Development
 
+Install [Rust](https://rustup.rs) 1.95 or newer. To run the app from source:
+
+```bash
+cargo run --release
+```
+
+To run the tests:
+
 ```bash
 cargo test
 ```
+
+Every push is tested and packaged on Windows, macOS and Linux. To publish a release, change `version` in `Cargo.toml`, then push a matching tag such as `v0.2.0`.
 
 | File | Contents |
 |---|---|

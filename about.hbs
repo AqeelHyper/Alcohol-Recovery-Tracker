@@ -1,0 +1,15 @@
+Alcohol Recovery Tracker uses the open source libraries below. Their source
+code is at the links shown. It also contains the Rust standard library, which
+is available under the MIT and Apache 2.0 licences.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}  {{#if crate.repository}}{{{crate.repository}}}{{else}}https://crates.io/crates/{{{crate.name}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
