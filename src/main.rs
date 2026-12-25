@@ -12,10 +12,13 @@ mod units;
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/figure/icon.png"))
+        .expect("the icon is part of the app");
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(app::TITLE)
-            .with_inner_size([1080.0, 740.0])
+            .with_icon(icon)
+            .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([420.0, 360.0]),
         ..Default::default()
     };

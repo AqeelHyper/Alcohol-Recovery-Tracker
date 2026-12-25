@@ -6,8 +6,8 @@ A desktop app, written in Rust, that estimates how far each part of your body ha
 
 ## What it does
 
-- **Body:** recovery for your brain, sleep, mood, heart, liver, stomach and gut, immune system and skin, with something new to read about each one every day. Every read links to its source.
-- **Log a drink:** add shots one unit at a time, or type any number of units. You see the effect on each body part before you save.
+- **Body:** a figure that starts as cold grey glass. Your brain, sleep, mood, heart, liver, stomach and gut, immune system and skin each get their colour back as they recover. There is something new to read about each one every day, with a link to its source.
+- **Log a drink:** add shots one unit at a time, or type any number of units. You watch the colour drain from the figure, and see the change for each part, before you save.
 - **History:** every entry and what it changed. Delete mistakes and the recovery is worked out again.
 - **Units:** UK units (8 g of alcohol) or US standard drinks (14 g). Switching never changes what you logged.
 
@@ -71,7 +71,8 @@ Every push is tested and packaged on Windows, macOS and Linux. To publish a rele
 | `src/body.rs` | Body parts, daily reads and sources |
 | `src/storage.rs` | The save file |
 | `src/app.rs` | The screens |
-| `src/figure.rs` | The drawn human figure |
+| `src/figure.rs` | The figure |
+| `assets/figure/source` | Scripts that draw the figure and the icon |
 | `src/theme.rs` | Colours, fonts and shared styling |
 
-The bundled font is [Atkinson Hyperlegible](https://www.brailleinstitute.org/freefont/), under the SIL Open Font License in [`assets/fonts`](assets/fonts).
+The bundled fonts are [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk) and [Literata](https://github.com/googlefonts/literata), cut down to the characters the app needs. Both are under the SIL Open Font License in [`assets/fonts`](assets/fonts).

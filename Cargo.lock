@@ -154,6 +154,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui_kittest",
+ "image",
  "serde",
  "serde_json",
  "tempfile",

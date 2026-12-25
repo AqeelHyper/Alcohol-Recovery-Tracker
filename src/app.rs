@@ -1,27 +1,27 @@
 //! The screens.
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, FontId, Frame, Layout, Margin, Panel, RichText, ScrollArea,
-    Stroke, TextEdit, Ui, vec2,
+    self, Align, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel, Rect,
+    RichText, ScrollArea, Stroke, TextEdit, Ui, vec2,
 };
 
-use crate::body::PARTS;
-use crate::figure;
-use crate::recovery::{self, Drink, Impact};
+use crate::body::{PART_COUNT, PARTS};
+use crate::figure::{self, Figure};
+use crate::recovery::{self, Drink, Impact, Recovery};
 use crate::storage::{Loaded, SaveData, Store};
-use crate::theme::{self, INK, MUTED, SETBACK, SURFACE, strong};
+use crate::theme::{self, GROUND, Grid, LIVING, SETBACK, SHEET, TEXT, muted, part_grid, strong};
 use crate::units::{UnitSystem, format_amount, parse_amount};
 
 pub const TITLE: &str = "Alcohol Recovery Tracker";
 
 /// How often an open window works the percentages out again.
 const REFRESH: Duration = Duration::from_secs(30);
-/// Below this width the figure moves above the list.
-const TWO_COLUMN_WIDTH: f32 = 780.0;
-const TEXT_WIDTH: f32 = 620.0;
+/// Below this width the figure moves above the words.
+const SIDE_BY_SIDE_WIDTH: f32 = 860.0;
 const DATE_FORMAT: &str = "%Y-%m-%d";
 const TIME_FORMAT: &str = "%H:%M";
 
@@ -36,7 +36,12 @@ pub struct App {
     phase: Phase,
     screen: Screen,
     notice: Option<Notice>,
-    selected: Option<usize>,
+    figure: Figure,
+    /// The part being read about.
+    selected: usize,
+    /// What the figure shows instead of today, while a drink is being entered.
+    preview: Option<(Impact, f64)>,
+    side_by_side: bool,
     setup: Setup,
     form: DrinkForm,
     start_text: String,
@@ -144,16 +149,20 @@ impl DrinkForm {
 impl App {
     pub fn new(ctx: &egui::Context, store: Option<Store>, clock: Clock) -> Self {
         theme::install(ctx);
-        let today = clock().date().format(DATE_FORMAT).to_string();
+        let today = clock().date();
         let mut app = Self {
             store,
             clock,
             phase: Phase::Setup,
             screen: Screen::Body,
             notice: None,
-            selected: None,
+            figure: Figure::new(ctx),
+            // A different part opens first each day.
+            selected: day_number(today).rem_euclid(PART_COUNT as i64) as usize,
+            preview: None,
+            side_by_side: true,
             setup: Setup {
-                start: today,
+                start: today.format(DATE_FORMAT).to_string(),
                 units: UnitSystem::default(),
             },
             form: DrinkForm::default(),
@@ -276,23 +285,23 @@ impl App {
     }
 
     fn navigation(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(strong(TITLE, 17.0));
-            ui.add_space(12.0);
+        ui.horizontal(|ui| {
             for (screen, name) in Screen::ALL {
                 let current = self.screen == screen;
-                let text = if current {
-                    RichText::new(name)
-                        .family(theme::bold())
-                        .color(Color32::WHITE)
-                } else {
-                    RichText::new(name).color(INK)
+                let main = screen == Screen::Log;
+                let button = match (main, current) {
+                    (true, false) => egui::Button::new(strong(name, 16.0).color(GROUND)).fill(TEXT),
+                    (true, true) => egui::Button::new(strong(name, 16.0))
+                        .fill(GROUND)
+                        .stroke(Stroke::new(1.5, TEXT)),
+                    (false, true) => egui::Button::new(strong(name, 16.0))
+                        .fill(theme::RAISED)
+                        .stroke(Stroke::NONE),
+                    (false, false) => egui::Button::new(muted(name))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                 };
-                let mut button = egui::Button::new(text).selected(current);
-                if current {
-                    button = button.fill(INK);
-                }
-                if ui.add(button).clicked() && !current {
+                if ui.add(button.selected(current)).clicked() && !current {
                     self.screen = screen;
                     self.notice = None;
                 }
@@ -305,21 +314,14 @@ impl App {
             return;
         };
         let (mut close, mut undo) = (false, false);
-        let color = if notice.is_error { SETBACK } else { INK };
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.5, color))
-            .corner_radius(6)
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = ui.button("Dismiss").clicked();
-                    undo = notice.undo.is_some() && ui.button("Undo").clicked();
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).wrap());
-                    });
-                });
+        let color = if notice.is_error { SETBACK } else { TEXT };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            close = ui.button("Dismiss").clicked();
+            undo = notice.undo.is_some() && ui.button("Undo").clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).wrap());
             });
+        });
         if undo {
             if let Some(drink) = self.notice.take().and_then(|notice| notice.undo) {
                 self.undo_delete(drink);
@@ -330,27 +332,24 @@ impl App {
     }
 
     fn setup_screen(&mut self, ui: &mut Ui, now: NaiveDateTime) {
-        ui.set_max_width(TEXT_WIDTH);
-        ui.add_space(16.0);
         ui.heading("See how your body recovers from alcohol");
         ui.label(
-            "Each part of your body heals at its own pace. This app estimates how far each one \
-             has come, and what every drink changes.",
+            "Each part of your body heals at its own pace. Here, each one gets its colour back \
+             as it recovers, and every drink takes some away.",
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         safety_note(ui);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let label = ui.label(strong("When did your recovery start?", 16.0));
         text_box(ui, &mut self.setup.start, 140.0).labelled_by(label.id);
-        ui.label(
-            RichText::new("Year-month-day. Every body part starts at 0% on this date.")
-                .color(MUTED),
-        );
-        ui.add_space(4.0);
+        ui.label(muted(
+            "Year-month-day. Every body part starts at 0% on this date.",
+        ));
+        ui.add_space(10.0);
         ui.label(strong("How do you count alcohol?", 16.0));
         unit_choice(ui, &mut self.setup.units);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
         let start = parse_start(&self.setup.start, now.date());
         if let Err(message) = &start {
@@ -371,89 +370,50 @@ impl App {
         }
     }
 
+    /// The part to read about today, one at a time.
     fn body_screen(&mut self, ui: &mut Ui, data: &SaveData, now: NaiveDateTime) {
-        let start = start_time(data);
-        let recovery = recovery::replay(start, &data.drinks, now).now;
-        let since = recovery::alcohol_free_since(start, &data.drinks, now);
-        let summary = |ui: &mut Ui| {
-            ui.heading(format!(
-                "Your body is about {} recovered",
-                percent(recovery.overall())
-            ));
-            ui.label(if since == start && now.date() == data.start {
-                // Only the date is known, so counting hours would be a guess.
-                "Today is your first day".to_owned()
-            } else {
-                alcohol_free_text(recovery::days_between(since, now))
-            });
-        };
-
-        if ui.available_width() < TWO_COLUMN_WIDTH {
-            ScrollArea::vertical().show(ui, |ui| {
-                summary(ui);
-                let size = vec2(ui.available_width(), 400.0);
-                let clicked = ui
-                    .allocate_ui(size, |ui| figure::show(ui, &recovery, self.selected))
-                    .inner;
-                self.part_list(ui, &recovery, now, clicked);
-            });
-            return;
-        }
-
-        let mut clicked = None;
-        let width = (ui.available_width() * 0.4).clamp(330.0, 520.0);
-        Panel::left("figure")
-            .resizable(false)
-            .exact_size(width)
-            .show_separator_line(false)
-            .frame(Frame::new().inner_margin(Margin {
-                right: 24,
-                ..Margin::ZERO
-            }))
-            .show(ui, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    summary(ui);
-                    ui.add_space(8.0);
-                    clicked = figure::show(ui, &recovery, self.selected);
-                });
-            });
-        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| self.part_list(ui, &recovery, now, clicked));
-        });
-    }
-
-    fn part_list(
-        &mut self,
-        ui: &mut Ui,
-        recovery: &recovery::Recovery,
-        now: NaiveDateTime,
-        clicked: Option<usize>,
-    ) {
-        if clicked.is_some() {
-            self.selected = clicked;
-        }
-        let day = i64::from(now.date().num_days_from_ce());
-        for (index, (part, progress)) in PARTS.iter().zip(recovery.0).enumerate() {
-            let selected = self.selected == Some(index);
-            let frame = Frame::new()
-                .fill(if selected { SURFACE } else { theme::GROUND })
-                .corner_radius(8)
-                .inner_margin(Margin::symmetric(16, 12));
-            let row = frame.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                split_row(ui, strong(part.name, 18.0), strong(percent(progress), 18.0));
-                theme::bar(ui, progress, None);
-                ui.label(RichText::new(part.stage(progress)).color(MUTED));
-                let read = part.read_for(day);
-                ui.label(RichText::new(read.text).color(INK));
-                ui.hyperlink_to(RichText::new(read.source.name).size(13.5), read.source.url);
-            });
-            if clicked == Some(index) {
-                row.response.scroll_to_me(Some(Align::Center));
-            }
-        }
+        let recovery = recovery::replay(start_time(data), &data.drinks, now).now;
+        let index = self.selected;
+        let (part, progress) = (&PARTS[index], recovery.0[index]);
+        let read = part.read_for(day_number(now.date()));
+        let chosen = Cell::new(index);
+        with_footer(
+            ui,
+            self.side_by_side,
+            |ui| {
+                ui.label(
+                    RichText::new(part.name)
+                        .font(FontId::new(42.0, theme::reading()))
+                        .color(TEXT),
+                );
+                ui.label(
+                    strong(format!("{} recovered", percent(progress)), 18.0).color(LIVING[index]),
+                );
+                ui.label(muted(part.stage(progress)));
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new(read.text)
+                        .font(FontId::new(22.0, theme::reading()))
+                        .line_height(Some(33.0))
+                        .color(TEXT),
+                );
+                ui.hyperlink_to(RichText::new(read.source.name).size(14.5), read.source.url);
+                ui.add_space(12.0);
+                let next = (index + 1) % PART_COUNT;
+                if ui
+                    .button(format!("Next read: {}", PARTS[next].name))
+                    .clicked()
+                {
+                    chosen.set(next);
+                }
+            },
+            |ui| {
+                if let Some(index) = part_grid(ui, &recovery, Grid::Choose(index)) {
+                    chosen.set(index);
+                }
+            },
+        );
+        self.selected = chosen.get();
     }
 
     fn log_screen(&mut self, ui: &mut Ui, data: &SaveData, now: NaiveDateTime) {
@@ -461,18 +421,36 @@ impl App {
             self.form.date = now.format(DATE_FORMAT).to_string();
             self.form.time = now.format(TIME_FORMAT).to_string();
         }
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if ui.available_width() < TWO_COLUMN_WIDTH {
-                let drink = self.drink_form(ui, data, now);
-                ui.add_space(20.0);
-                impact_preview(ui, data, drink, now);
-            } else {
-                ui.columns_const(|[left, right]| {
-                    let drink = self.drink_form(left, data, now);
-                    impact_preview(right, data, drink, now);
-                });
-            }
+        let start = start_time(data);
+        let shown = self.preview;
+        let side_by_side = self.side_by_side;
+        let mut drink = None;
+        with_footer(
+            ui,
+            side_by_side,
+            |ui| drink = self.drink_form(ui, data, now),
+            |ui| {
+                if let Some((impact, grams)) = shown {
+                    let amount = data.units.describe(grams);
+                    ui.label(strong(format!("What {amount} would change today"), 17.0));
+                    let compare = Grid::Compare(&impact.before, change_text);
+                    part_grid(ui, &impact.after, compare);
+                } else {
+                    ui.label(strong("Your recovery today", 17.0));
+                    let today = recovery::replay(start, &data.drinks, now).now;
+                    part_grid(ui, &today, Grid::Show);
+                }
+            },
+        );
+        let preview = drink.map(|drink| {
+            let grams = drink.grams;
+            (recovery::preview(start, &data.drinks, drink, now), grams)
         });
+        if self.preview != preview {
+            self.preview = preview;
+            // The figure and the grid may already be drawn for this frame.
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Returns the drink described by the form, if it is complete.
@@ -487,12 +465,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut form.amount)
-                    .font(FontId::new(28.0, theme::bold()))
-                    .margin(Margin::symmetric(12, 8))
+                    .font(FontId::new(40.0, theme::semibold()))
+                    .margin(Margin::symmetric(18, 8))
                     .desired_width(110.0),
             )
             .labelled_by(label.id);
-            let shot = egui::Button::new(strong("+1 shot", 18.0)).min_size(vec2(110.0, 52.0));
+            let shot = egui::Button::new(strong("+1 shot", 19.0))
+                .corner_radius(CornerRadius::same(32))
+                .min_size(vec2(124.0, 64.0));
             if ui.add(shot).clicked() {
                 form.add_shot();
             }
@@ -501,13 +481,10 @@ impl App {
                 form.tried_to_save = false;
             }
         });
-        ui.label(
-            RichText::new(format!(
-                "One shot counts as {}.",
-                data.units.describe(data.units.to_grams(1.0))
-            ))
-            .color(MUTED),
-        );
+        ui.label(muted(format!(
+            "One shot counts as {}.",
+            data.units.describe(data.units.to_grams(1.0))
+        )));
 
         let amount = parse_amount(&form.amount);
         if let Err(message) = &amount
@@ -519,9 +496,9 @@ impl App {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let label = ui.label("Date");
-            let date = text_box(ui, &mut form.date, 110.0).labelled_by(label.id);
+            let date = text_box(ui, &mut form.date, 116.0).labelled_by(label.id);
             let label = ui.label("Time");
-            let time = text_box(ui, &mut form.time, 64.0).labelled_by(label.id);
+            let time = text_box(ui, &mut form.time, 70.0).labelled_by(label.id);
             if date.changed() || time.changed() {
                 form.backdated = true;
             }
@@ -535,10 +512,7 @@ impl App {
         }
 
         ui.add_space(12.0);
-        // In a row of its own, so the column does not stretch it.
-        let save = ui
-            .horizontal(|ui| theme::primary_button(ui, "Save drink").clicked())
-            .inner;
+        let save = theme::primary_button(ui, "Save drink").clicked();
         let (Ok(amount), Ok(at)) = (amount, when) else {
             form.tried_to_save |= save;
             return None;
@@ -576,7 +550,7 @@ impl App {
 
         let mut delete = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(760.0);
+            ui.add_space(4.0);
             for drink in drinks {
                 let impact = timeline
                     .impacts
@@ -602,7 +576,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 3.0;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(strong(&amount, 18.0));
-                                ui.label(RichText::new(&when).color(MUTED));
+                                ui.label(muted(&when));
                             });
                             ui.label(impact.map_or_else(
                                 || "Dated in the future, so it is not counted yet.".to_owned(),
@@ -611,6 +585,7 @@ impl App {
                         });
                     });
                 });
+                ui.add_space(4.0);
                 ui.separator();
             }
         });
@@ -621,15 +596,13 @@ impl App {
 
     fn settings_screen(&mut self, ui: &mut Ui, data: &SaveData, now: NaiveDateTime) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(TEXT_WIDTH);
             ui.heading("Settings");
             ui.label(strong("Units", 16.0));
             let mut units = data.units;
             unit_choice(ui, &mut units);
-            ui.label(
-                RichText::new("Changing this converts what you see. Your history stays the same.")
-                    .color(MUTED),
-            );
+            ui.label(muted(
+                "Changing this converts what you see. Your history stays the same.",
+            ));
             if units != data.units {
                 let mut data = data.clone();
                 data.units = units;
@@ -667,10 +640,108 @@ impl App {
                  account can read it.",
             );
             if let Some(store) = &self.store {
-                ui.label(
-                    RichText::new(format!("Saved at {}", store.path().display())).color(MUTED),
-                );
+                ui.label(muted(format!("Saved at {}", store.path().display())));
             }
+        });
+    }
+}
+
+impl App {
+    /// The figure beside the words, or above them in a narrow window.
+    fn stage(
+        &mut self,
+        ui: &mut Ui,
+        recovery: &Recovery,
+        headline: Option<Headline>,
+        words: impl FnOnce(&mut Self, &mut Ui),
+    ) {
+        let selected = (headline.is_some() && self.screen == Screen::Body).then_some(self.selected);
+        let mut clicked = None;
+        let width = ui.available_width();
+        self.side_by_side = width >= SIDE_BY_SIDE_WIDTH;
+        if self.side_by_side {
+            let sheet = Frame::new()
+                .fill(SHEET)
+                .corner_radius(CornerRadius {
+                    nw: 28,
+                    ..CornerRadius::ZERO
+                })
+                .inner_margin(Margin {
+                    left: 36,
+                    right: 28,
+                    top: 28,
+                    bottom: 20,
+                });
+            Panel::right("sheet")
+                .resizable(false)
+                .exact_size((width * 0.45).clamp(420.0, 600.0))
+                .show_separator_line(false)
+                .frame(sheet)
+                .show(ui, |ui| words(self, ui));
+            CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+                let space = ui.max_rect();
+                clicked = self
+                    .figure
+                    .show(ui, space, recovery, headline.is_some(), selected);
+                if let Some(headline) = headline {
+                    // The space beside the head.
+                    let corner = space.min + vec2(28.0, 12.0);
+                    let area = Rect::from_min_size(corner, vec2(space.width() * 0.32, 200.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                        headline.show(ui);
+                    });
+                }
+            });
+        } else {
+            let sheet = Frame::new()
+                .fill(SHEET)
+                .inner_margin(Margin::symmetric(20, 20));
+            let shows_figure =
+                headline.is_some() && matches!(self.screen, Screen::Body | Screen::Log);
+            if shows_figure || headline.is_none() {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    if let Some(headline) = headline {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(20, 4))
+                            .show(ui, |ui| headline.show(ui));
+                        let size = vec2(ui.available_width(), (width * 1.1).min(460.0));
+                        let (space, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        clicked = self.figure.show(ui, space, recovery, true, None);
+                    }
+                    sheet.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        words(self, ui);
+                    });
+                });
+            } else {
+                CentralPanel::default()
+                    .frame(sheet)
+                    .show(ui, |ui| words(self, ui));
+            }
+        }
+        if let Some(index) = clicked
+            && selected.is_some() | !self.side_by_side
+        {
+            self.selected = index;
+        }
+    }
+
+    fn tracking_screen(&mut self, ui: &mut Ui, data: &SaveData, now: NaiveDateTime) {
+        if self.screen != Screen::Log {
+            self.preview = None;
+        }
+        let today = recovery::replay(start_time(data), &data.drinks, now).now;
+        let shown = self.preview.map_or(today, |(impact, _)| impact.after);
+        let headline = Headline {
+            today: today.overall(),
+            shown: shown.overall(),
+            since: since_text(data, now),
+        };
+        self.stage(ui, &shown, Some(headline), |app, ui| match app.screen {
+            Screen::Body => app.body_screen(ui, data, now),
+            Screen::Log => app.log_screen(ui, data, now),
+            Screen::History => app.history_screen(ui, data, now),
+            Screen::Settings => app.settings_screen(ui, data, now),
         });
     }
 }
@@ -679,10 +750,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(REFRESH);
         let now = (self.clock)();
+        let window = ui.max_rect();
+        ui.painter().rect_filled(window, 0.0, GROUND);
+        // Centred on the figure, which is on the left when there is room.
+        let share = if window.width() >= SIDE_BY_SIDE_WIDTH {
+            0.275
+        } else {
+            0.5
+        };
+        let center = window.min + window.size() * vec2(share, 0.5);
+        figure::backlight(ui.painter(), center, window.height() * 0.75);
 
-        let bar = Frame::new()
-            .fill(theme::GROUND)
-            .inner_margin(Margin::symmetric(24, 12));
+        let bar = Frame::new().inner_margin(Margin::symmetric(14, 12));
         if matches!(self.phase, Phase::Tracking(_)) {
             Panel::top("navigation")
                 .frame(bar)
@@ -691,93 +770,94 @@ impl eframe::App for App {
         }
         if self.notice.is_some() {
             Panel::top("notice")
-                .frame(bar)
+                .frame(bar.fill(SHEET).inner_margin(Margin::symmetric(28, 8)))
                 .show_separator_line(false)
                 .show(ui, |ui| self.notice(ui));
         }
 
-        let content = Frame::new().fill(theme::GROUND).inner_margin(Margin {
-            left: 24,
-            right: 16,
-            top: 8,
-            bottom: 12,
-        });
-        CentralPanel::default().frame(content).show(ui, |ui| {
-            let data = match &self.phase {
-                Phase::Blocked(message) => {
-                    ui.heading("Your data can't be opened");
-                    ui.label(message);
-                    if theme::primary_button(ui, "Try again").clicked() {
-                        self.load();
-                    }
-                    return;
-                }
-                Phase::Setup => {
+        match &self.phase {
+            Phase::Blocked(message) => {
+                let message = message.clone();
+                CentralPanel::default()
+                    .frame(Frame::new().fill(GROUND).inner_margin(Margin::same(28)))
+                    .show(ui, |ui| {
+                        ui.heading("Your data can't be opened");
+                        ui.label(message);
+                        if theme::primary_button(ui, "Try again").clicked() {
+                            self.load();
+                        }
+                    });
+            }
+            Phase::Setup => self.stage(ui, &Recovery::NONE, None, |app, ui| {
+                if app.side_by_side {
                     ScrollArea::vertical()
                         .auto_shrink(false)
-                        .show(ui, |ui| self.setup_screen(ui, now));
-                    return;
+                        .show(ui, |ui| app.setup_screen(ui, now));
+                } else {
+                    app.setup_screen(ui, now);
                 }
-                Phase::Tracking(data) => data.clone(),
-            };
-            match self.screen {
-                Screen::Body => self.body_screen(ui, &data, now),
-                Screen::Log => self.log_screen(ui, &data, now),
-                Screen::History => self.history_screen(ui, &data, now),
-                Screen::Settings => self.settings_screen(ui, &data, now),
+            }),
+            Phase::Tracking(data) => {
+                let data = data.clone();
+                self.tracking_screen(ui, &data, now);
             }
-        });
+        }
     }
 }
 
-fn impact_preview(ui: &mut Ui, data: &SaveData, drink: Option<Drink>, now: NaiveDateTime) {
-    let impact = match &drink {
-        Some(drink) => recovery::preview(start_time(data), &data.drinks, drink.clone(), now),
-        None => {
-            let current = recovery::replay(start_time(data), &data.drinks, now).now;
-            Impact {
-                before: current,
-                after: current,
-            }
-        }
-    };
-    theme::surface().show(ui, |ui| {
-        ui.label(strong(
-            match &drink {
-                Some(drink) => format!(
-                    "What {} would change today",
-                    data.units.describe(drink.grams)
-                ),
-                None => "Your recovery today".to_owned(),
-            },
-            18.0,
-        ));
-        for (part, (before, after)) in PARTS
-            .iter()
-            .zip(impact.before.0.into_iter().zip(impact.after.0))
-        {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            ui.add_space(3.0);
-            let (text, color) = match &drink {
-                Some(_) => (change_text(before, after), SETBACK),
-                None => (percent(before), INK),
-            };
-            split_row(
-                ui,
-                RichText::new(part.name).color(INK),
-                RichText::new(text).family(theme::bold()).color(color),
-            );
-            theme::bar(ui, after, drink.as_ref().map(|_| before));
-        }
-    });
+/// The words beside the figure's head.
+struct Headline {
+    today: f64,
+    /// Lower than today while a drink is being entered.
+    shown: f64,
+    since: String,
 }
 
-fn split_row(ui: &mut Ui, left: RichText, right: RichText) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().interact_size.y = 0.0;
-        ui.label(left);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(right));
-    });
+impl Headline {
+    fn show(self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(strong(percent(self.shown), 58.0));
+        ui.label(strong("recovered overall", 17.0));
+        if self.shown < self.today {
+            let text = format!("Down from {}", percent(self.today));
+            ui.label(strong(text, 16.0).color(SETBACK));
+        } else {
+            ui.label(muted(self.since));
+        }
+    }
+}
+
+/// Keeps the footer at the bottom when there is room. Otherwise it follows
+/// the content, and both scroll.
+fn with_footer(
+    ui: &mut Ui,
+    side_by_side: bool,
+    content: impl FnOnce(&mut Ui),
+    footer: impl FnOnce(&mut Ui),
+) {
+    if !side_by_side {
+        content(ui);
+        ui.add_space(24.0);
+        footer(ui);
+    } else if ui.available_height() < 560.0 {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            content(ui);
+            ui.add_space(24.0);
+            footer(ui);
+        });
+    } else {
+        Panel::bottom("footer")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin {
+                top: 16,
+                ..Margin::ZERO
+            }))
+            .show(ui, footer);
+        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, content);
+        });
+    }
 }
 
 fn text_box(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
@@ -796,12 +876,11 @@ fn unit_choice(ui: &mut Ui, units: &mut UnitSystem) {
 
 fn safety_note(ui: &mut Ui) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.5, SETBACK))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(16, 12))
+        .fill(theme::WARNING)
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(18, 14))
         .show(ui, |ui| {
-            ui.label(RichText::new(SAFETY).color(INK));
+            ui.label(RichText::new(SAFETY).color(TEXT));
         });
 }
 
@@ -823,6 +902,22 @@ fn parse_start(text: &str, today: NaiveDate) -> Result<NaiveDate, String> {
         Err("The start date can't be in the future.".to_owned())
     } else {
         Ok(start)
+    }
+}
+
+/// Decides which read is shown.
+fn day_number(date: NaiveDate) -> i64 {
+    i64::from(date.num_days_from_ce())
+}
+
+fn since_text(data: &SaveData, now: NaiveDateTime) -> String {
+    let start = start_time(data);
+    let since = recovery::alcohol_free_since(start, &data.drinks, now);
+    if since == start && now.date() == data.start {
+        // Only the date is known, so counting hours would be a guess.
+        "Today is your first day".to_owned()
+    } else {
+        alcohol_free_text(recovery::days_between(since, now))
     }
 }
 
@@ -865,13 +960,11 @@ fn alcohol_free_text(days: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::fs;
     use std::path::Path;
     use std::rc::Rc;
 
     use super::*;
-    use crate::recovery::Recovery;
     use egui::Role;
     use egui_kittest::{Harness, kittest::Queryable};
 
@@ -888,6 +981,8 @@ mod tests {
         let store = Store::in_folder(folder);
         let mut app = Harness::builder()
             .with_size(size)
+            // Enough for the figure to finish changing colour.
+            .with_max_steps(20)
             .build_eframe(move |context| App::new(&context.egui_ctx, Some(store), clock));
         app.run();
         app
@@ -960,7 +1055,7 @@ mod tests {
         assert_eq!(on_disk(folder.path()).start, noon(1).date());
         app.get_by_label("30 days without alcohol");
         for part in &PARTS {
-            app.get_by_label(part.name);
+            app.get_by_label_contains(&format!("Show {}", part.name));
         }
     }
 
@@ -996,10 +1091,11 @@ mod tests {
         };
         let start = start_time(data(&app));
         let expected = recovery::preview(start, &[], drink.clone(), noon(31)).after;
-        for (before, after) in before.0.iter().zip(expected.0) {
-            let text = change_text(*before, after);
-            assert!(app.query_all_by_label(&text).next().is_some(), "{text}");
+        for (index, part) in PARTS.iter().enumerate() {
+            let change = change_text(before.0[index], expected.0[index]);
+            app.get_by_label(&format!("{} {change}", part.name));
         }
+        app.get_by_label(&format!("Down from {}", percent(before.overall())));
         click(&mut app, "Save drink");
         assert_eq!(on_disk(folder.path()).drinks, [drink]);
         assert_eq!(recovery_now(data(&app)), expected);
@@ -1163,17 +1259,20 @@ mod tests {
     }
 
     #[test]
-    fn figure_selects_a_part_by_mouse_and_keyboard() {
+    fn parts_are_chosen_by_mouse_and_keyboard() {
         let folder = tempfile::tempdir().unwrap();
         let mut app = tracking(folder.path());
         app.get_by_label_contains("Show Liver").click();
         app.run();
-        assert_eq!(app.state().selected, Some(4));
+        assert_eq!(app.state().selected, 4);
+        app.get_by_label(PARTS[4].read_for(day_number(noon(31).date())).text);
+        click(&mut app, "Next read: Stomach & gut");
+        assert_eq!(app.state().selected, 5);
         app.get_by_label_contains("Show Skin").focus();
         app.run();
         app.key_press(egui::Key::Enter);
         app.run();
-        assert_eq!(app.state().selected, Some(7));
+        assert_eq!(app.state().selected, 7);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub struct Drink {
 pub struct Recovery(pub [f64; PART_COUNT]);
 
 impl Recovery {
-    const NONE: Self = Self([0.0; PART_COUNT]);
+    pub const NONE: Self = Self([0.0; PART_COUNT]);
 
     pub fn overall(&self) -> f64 {
         self.0.iter().sum::<f64>() / PART_COUNT as f64

@@ -1,58 +1,162 @@
-//! The figure on the Body screen. Every body part is a shape that fills with
-//! colour from the bottom up as it recovers. The skin is the figure's outline.
+//! The figure. Every body part is painted twice: cold grey glass, and its
+//! living colour on top, which gets stronger as the part recovers. The skin
+//! warms the outline and the mood is the light around the head.
+//!
+//! The pictures come from `assets/figure/source`.
+
+use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, FontId, Painter, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
-    pos2, vec2,
+    self, Color32, ColorImage, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle,
+    TextureOptions, Ui, pos2, vec2,
 };
 
-use crate::body::PARTS;
+use crate::body::{PART_COUNT, PARTS};
 use crate::recovery::Recovery;
-use crate::theme::{GROUND, INK, MARIGOLD, bold};
+use crate::theme::{GLOW, GROUND, TEXT};
 
-/// Size of the drawing before scaling.
-const CANVAS: Vec2 = vec2(300.0, 400.0);
-const BODY: Color32 = Color32::from_rgb(0x3D, 0x23, 0x49);
-const EMPTY: Color32 = Color32::from_rgb(0x72, 0x55, 0x82);
-const EMPTY_SKIN: Color32 = Color32::from_rgb(0xAE, 0xA1, 0xBC);
-const SKIN_WIDTH: f32 = 6.0;
+/// Size of the drawing. All positions below are on this canvas.
+const CANVAS: egui::Vec2 = vec2(800.0, 1000.0);
+/// Seconds for a change to cover about two thirds of its distance.
+const EASE: f32 = 0.22;
 
-/// Where a part is drawn, in the order of `PARTS`.
-#[derive(Clone, Copy)]
-enum Organ {
-    Brain,
-    Eyes,
-    Mouth,
-    Heart,
-    Liver,
-    Gut,
-    Shield,
-    Outline,
+struct Art {
+    living: &'static [u8],
+    dormant: Option<&'static [u8]>,
+    /// Left, top, width and height of the picture.
+    place: [f32; 4],
+    /// Clickable areas: left, top, right and bottom.
+    targets: &'static [[f32; 4]],
 }
 
-const ORGANS: [Organ; PARTS.len()] = [
-    Organ::Brain,
-    Organ::Eyes,
-    Organ::Mouth,
-    Organ::Heart,
-    Organ::Liver,
-    Organ::Gut,
-    Organ::Shield,
-    Organ::Outline,
+macro_rules! png {
+    ($name:literal) => {
+        include_bytes!(concat!("../assets/figure/", $name, ".png")).as_slice()
+    };
+}
+
+/// The body without any part recovered.
+const BODY: (&[u8], [f32; 4]) = (png!("body"), [30.0, 30.0, 740.0, 970.0]);
+
+/// In the order of `PARTS`.
+const ART: [Art; PART_COUNT] = [
+    Art {
+        living: png!("brain"),
+        dormant: Some(png!("brain-dormant")),
+        place: [260.0, 40.0, 280.0, 210.0],
+        targets: &[[305.0, 75.0, 495.0, 205.0]],
+    },
+    Art {
+        living: png!("sleep"),
+        dormant: Some(png!("sleep-dormant")),
+        place: [300.0, 210.0, 200.0, 80.0],
+        targets: &[[315.0, 222.0, 485.0, 275.0]],
+    },
+    Art {
+        living: png!("mood"),
+        dormant: None,
+        place: [200.0, 0.0, 400.0, 390.0],
+        targets: &[[215.0, 10.0, 585.0, 330.0]],
+    },
+    Art {
+        living: png!("heart"),
+        dormant: Some(png!("heart-dormant")),
+        place: [340.0, 430.0, 210.0, 290.0],
+        targets: &[[385.0, 480.0, 500.0, 662.0]],
+    },
+    Art {
+        living: png!("liver"),
+        dormant: Some(png!("liver-dormant")),
+        place: [230.0, 610.0, 310.0, 240.0],
+        targets: &[[280.0, 662.0, 445.0, 795.0]],
+    },
+    Art {
+        living: png!("gut"),
+        dormant: Some(png!("gut-dormant")),
+        place: [270.0, 630.0, 300.0, 340.0],
+        targets: &[[445.0, 680.0, 530.0, 800.0], [300.0, 800.0, 510.0, 950.0]],
+    },
+    Art {
+        living: png!("immune"),
+        dormant: Some(png!("immune-dormant")),
+        place: [70.0, 310.0, 660.0, 690.0],
+        targets: &[[185.0, 460.0, 245.0, 550.0], [555.0, 460.0, 615.0, 550.0]],
+    },
+    Art {
+        living: png!("skin"),
+        dormant: None,
+        place: [0.0, 10.0, 800.0, 990.0],
+        targets: &[[75.0, 410.0, 725.0, 1000.0]],
+    },
 ];
 
-enum Label {
-    /// On the body, centred here.
-    Inside(Pos2),
-    /// Beside the body, with a line to the part.
-    Beside {
-        at: Pos2,
-        align: Align2,
-        line: [Pos2; 2],
-    },
+/// Back to front: mood, skin, immune system, gut, liver, heart, brain, sleep.
+const ORDER: [usize; PART_COUNT] = [2, 7, 6, 5, 4, 3, 0, 1];
+const MOOD: usize = 2;
+
+/// One picture at full and half size, so it stays smooth when drawn small.
+struct Picture {
+    full: TextureHandle,
+    half: TextureHandle,
+    place: Rect,
 }
 
-/// Maps drawing coordinates to the screen.
+impl Picture {
+    fn load(ctx: &egui::Context, png: &[u8], [x, y, width, height]: [f32; 4]) -> Self {
+        let pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .expect("the figure's pictures are part of the app")
+            .into_rgba8();
+        let size = [pixels.width() as usize, pixels.height() as usize];
+        let full = ColorImage::from_rgba_unmultiplied(size, pixels.as_raw());
+        let half = halve(&full);
+        let texture = |image| ctx.load_texture("figure", Arc::new(image), TextureOptions::LINEAR);
+        Self {
+            full: texture(full),
+            half: texture(half),
+            place: Rect::from_min_size(pos2(x, y), vec2(width, height)),
+        }
+    }
+
+    fn paint(&self, painter: &Painter, frame: Frame, strength: f32) {
+        if strength <= 0.0 {
+            return;
+        }
+        let rect = frame.rect(self.place);
+        let pixels = rect.width() * painter.ctx().pixels_per_point();
+        let texture = if pixels > self.half.resolution()[0] as f32 * 1.1 {
+            &self.full
+        } else {
+            &self.half
+        };
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(strength.min(1.0));
+        painter.image(texture.id(), rect, whole, tint);
+    }
+}
+
+/// Averages each block of two by two pixels.
+fn halve(image: &ColorImage) -> ColorImage {
+    let [width, height] = image.resolution();
+    let size = [(width / 2).max(1), (height / 2).max(1)];
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let mut sum = [0u16; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x, y) = ((x * 2 + dx).min(width - 1), (y * 2 + dy).min(height - 1));
+                let pixel = image.pixels()[y * width + x].to_array();
+                for (sum, value) in sum.iter_mut().zip(pixel) {
+                    *sum += u16::from(value);
+                }
+            }
+            let [r, g, b, a] = sum.map(|sum| ((sum + 2) / 4) as u8);
+            pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
+        }
+    }
+    ColorImage::new(size, pixels)
+}
+
+/// Maps the canvas to the screen.
 #[derive(Clone, Copy)]
 struct Frame {
     origin: Pos2,
@@ -67,281 +171,168 @@ impl Frame {
     fn rect(self, rect: Rect) -> Rect {
         Rect::from_min_max(self.at(rect.min), self.at(rect.max))
     }
-
-    fn circle(self, x: f32, y: f32, radius: f32, color: Color32) -> Shape {
-        Shape::circle_filled(self.at(pos2(x, y)), radius * self.scale, color)
-    }
-
-    fn polygon(self, points: &[(f32, f32)], color: Color32) -> Shape {
-        let points = points.iter().map(|&(x, y)| self.at(pos2(x, y))).collect();
-        Shape::convex_polygon(points, color, Stroke::NONE)
-    }
-
-    /// A line with round ends and joints.
-    fn tube(self, points: &[(f32, f32)], radius: f32, color: Color32) -> Vec<Shape> {
-        let mut shapes: Vec<Shape> = points
-            .iter()
-            .map(|&(x, y)| self.circle(x, y, radius, color))
-            .collect();
-        for pair in points.windows(2) {
-            let ends = [pair[0], pair[1]].map(|(x, y)| self.at(pos2(x, y)));
-            let stroke = Stroke::new(radius * 2.0 * self.scale, color);
-            shapes.push(Shape::line_segment(ends, stroke));
-        }
-        shapes
-    }
-
-    /// The lower half of an ellipse.
-    fn half_moon(self, x: f32, y: f32, radius: Vec2, color: Color32) -> Shape {
-        let points: Vec<_> = (0..=20)
-            .map(|step| {
-                let angle = std::f32::consts::PI * step as f32 / 20.0;
-                (x + radius.x * angle.cos(), y + radius.y * angle.sin())
-            })
-            .collect();
-        self.polygon(&points, color)
-    }
-
-    /// The whole silhouette, optionally grown to form the outline.
-    fn silhouette(self, grow: f32, color: Color32) -> Vec<Shape> {
-        let mut shapes = vec![Shape::ellipse_filled(
-            self.at(pos2(150.0, 78.0)),
-            vec2(50.0 + grow, 62.0 + grow) * self.scale,
-            color,
-        )];
-        shapes.extend(self.tube(&[(150.0, 125.0), (150.0, 170.0)], 21.0 + grow, color));
-        shapes.extend(self.tube(&[(92.0, 192.0), (208.0, 192.0)], 28.0 + grow, color));
-        shapes.push(self.polygon(
-            &[
-                (88.0 - grow, 185.0),
-                (212.0 + grow, 185.0),
-                (204.0 + grow, 420.0),
-                (96.0 - grow, 420.0),
-            ],
-            color,
-        ));
-        for points in [
-            [(84.0, 192.0), (62.0, 290.0), (54.0, 430.0)],
-            [(216.0, 192.0), (238.0, 290.0), (246.0, 430.0)],
-        ] {
-            shapes.extend(self.tube(&points, 20.0 + grow, color));
-        }
-        shapes
-    }
 }
 
-impl Organ {
-    fn shapes(self, frame: Frame, color: Color32) -> Vec<Shape> {
-        match self {
-            Self::Brain => vec![
-                frame.circle(129.0, 52.0, 15.0, color),
-                frame.circle(150.0, 44.0, 20.0, color),
-                frame.circle(171.0, 52.0, 15.0, color),
-                frame.polygon(
-                    &[(129.0, 50.0), (171.0, 50.0), (171.0, 67.0), (129.0, 67.0)],
-                    color,
-                ),
-            ],
-            Self::Eyes => [130.0, 170.0]
-                .map(|x| frame.half_moon(x, 80.0, vec2(12.0, 11.0), color))
-                .to_vec(),
-            Self::Mouth => vec![frame.half_moon(150.0, 106.0, vec2(20.0, 14.0), color)],
-            Self::Heart => vec![
-                frame.circle(175.0, 195.0, 11.0, color),
-                frame.circle(193.0, 195.0, 11.0, color),
-                frame.polygon(&[(165.8, 201.0), (202.2, 201.0), (184.0, 222.0)], color),
-                frame.polygon(
-                    &[
-                        (175.0, 194.0),
-                        (193.0, 194.0),
-                        (196.0, 202.0),
-                        (172.0, 202.0),
-                    ],
-                    color,
-                ),
-            ],
-            Self::Liver => vec![frame.polygon(
-                &[
-                    (104.0, 250.0),
-                    (112.0, 244.0),
-                    (164.0, 246.0),
-                    (170.0, 252.0),
-                    (150.0, 266.0),
-                    (120.0, 280.0),
-                    (107.0, 276.0),
-                ],
-                color,
-            )],
-            Self::Gut => frame.tube(
-                &[
-                    (192.0, 270.0),
-                    (184.0, 313.0),
-                    (116.0, 313.0),
-                    (116.0, 334.0),
-                    (184.0, 334.0),
-                    (184.0, 355.0),
-                    (116.0, 355.0),
-                ],
-                8.0,
-                color,
+pub struct Figure {
+    body: Picture,
+    living: [Picture; PART_COUNT],
+    dormant: [Option<Picture>; PART_COUNT],
+    /// What is on screen now. Moves smoothly towards the real recovery.
+    shown: [f32; PART_COUNT],
+}
+
+impl Figure {
+    pub fn new(ctx: &egui::Context) -> Self {
+        Self {
+            body: Picture::load(ctx, BODY.0, BODY.1),
+            living: ART
+                .each_ref()
+                .map(|art| Picture::load(ctx, art.living, art.place)),
+            dormant: ART
+                .each_ref()
+                .map(|art| art.dormant.map(|png| Picture::load(ctx, png, art.place))),
+            shown: [0.0; PART_COUNT],
+        }
+    }
+
+    /// Fills the space with the figure. Returns the part that was clicked.
+    /// The mouse is an extra way in: the grid of parts has the same buttons
+    /// for keyboards and screen readers.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        space: Rect,
+        recovery: &Recovery,
+        clickable: bool,
+        selected: Option<usize>,
+    ) -> Option<usize> {
+        self.ease_towards(ui, recovery);
+        let scale = (space.width() / CANVAS.x).min(space.height() / CANVAS.y);
+        let frame = Frame {
+            origin: pos2(
+                space.center().x - CANVAS.x * scale / 2.0,
+                space.bottom() - CANVAS.y * scale,
             ),
-            Self::Shield => vec![frame.polygon(
-                &[
-                    (102.0, 186.0),
-                    (118.0, 182.0),
-                    (134.0, 186.0),
-                    (132.0, 204.0),
-                    (118.0, 220.0),
-                    (104.0, 204.0),
-                ],
-                color,
-            )],
-            Self::Outline => frame.silhouette(SKIN_WIDTH, color),
+            scale,
+        };
+        let painter = ui.painter().with_clip_rect(space.intersect(ui.clip_rect()));
+
+        let mut clicked = None;
+        for index in ORDER {
+            if let Some(dormant) = &self.dormant[index] {
+                dormant.paint(&painter, frame, 1.0);
+            }
+            // Bent, so that losing a little of a lot is easy to see.
+            self.living[index].paint(&painter, frame, self.shown[index].powf(1.5));
+            // The light around the head is the only thing behind the body.
+            if index == MOOD {
+                self.body.paint(&painter, frame, 1.0);
+            }
+            let targets = if clickable { ART[index].targets } else { &[] };
+            for (number, &[left, top, right, bottom]) in targets.iter().enumerate() {
+                let target = frame.rect(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
+                let id = ui.scope_id().with(("figure", index, number));
+                let response = ui
+                    .interact(target, id, Sense::CLICK)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text_at_pointer(format!(
+                        "{} {:.0}%",
+                        PARTS[index].name,
+                        recovery.0[index] * 100.0
+                    ));
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
         }
+        if let Some(index) = selected {
+            point_out(&painter, frame, index, space.right());
+        }
+        clicked
     }
 
-    fn bounds(self) -> Rect {
-        let [left, top, right, bottom] = match self {
-            Self::Brain => [114.0, 24.0, 186.0, 67.0],
-            Self::Eyes => [118.0, 80.0, 182.0, 91.0],
-            Self::Mouth => [130.0, 106.0, 170.0, 120.0],
-            Self::Heart => [164.0, 184.0, 204.0, 222.0],
-            Self::Liver => [104.0, 244.0, 170.0, 280.0],
-            Self::Gut => [108.0, 262.0, 200.0, 363.0],
-            Self::Shield => [102.0, 182.0, 134.0, 220.0],
-            Self::Outline => [30.0, 10.0, 270.0, 400.0],
-        };
-        Rect::from_min_max(pos2(left, top), pos2(right, bottom))
-    }
-
-    fn label(self) -> Label {
-        let left = |y: f32, to: Pos2| Label::Beside {
-            at: pos2(52.0, y),
-            align: Align2::RIGHT_CENTER,
-            line: [pos2(58.0, y), to],
-        };
-        let right = |y: f32, to: Pos2| Label::Beside {
-            at: pos2(248.0, y),
-            align: Align2::LEFT_CENTER,
-            line: [pos2(242.0, y), to],
-        };
-        match self {
-            Self::Brain => left(46.0, pos2(118.0, 46.0)),
-            Self::Eyes => right(84.0, pos2(178.0, 84.0)),
-            Self::Mouth => left(110.0, pos2(134.0, 110.0)),
-            Self::Outline => right(128.0, pos2(196.0, 128.0)),
-            Self::Heart => Label::Inside(pos2(184.0, 233.0)),
-            Self::Liver => Label::Inside(pos2(138.0, 289.0)),
-            Self::Gut => Label::Inside(pos2(150.0, 377.0)),
-            Self::Shield => Label::Inside(pos2(114.0, 233.0)),
-        }
-    }
-}
-
-/// Draws the figure as large as fits. Returns the part that was clicked.
-pub fn show(ui: &mut Ui, recovery: &Recovery, selected: Option<usize>) -> Option<usize> {
-    let available = ui.available_size();
-    let scale = (available.x / CANVAS.x)
-        .min(available.y / CANVAS.y)
-        .clamp(0.8, 1.8);
-    let width = available.x.max(CANVAS.x * scale);
-    let (space, _) = ui.allocate_exact_size(vec2(width, CANVAS.y * scale), Sense::hover());
-    let frame = Frame {
-        origin: pos2(space.center().x - CANVAS.x * scale / 2.0, space.top()),
-        scale,
-    };
-    let painter = ui.painter().with_clip_rect(space.intersect(ui.clip_rect()));
-
-    let mut clicked = None;
-    // The outline goes first: the body and the other parts are on top of it.
-    for index in (0..PARTS.len()).rev() {
-        let organ = ORGANS[index];
-        let progress = recovery.0[index];
-        fill(&painter, frame, organ, progress);
-        if matches!(organ, Organ::Outline) {
-            painter.extend(frame.silhouette(0.0, BODY));
-        }
-
-        let is_selected = selected == Some(index);
-        let label = draw_label(&painter, frame, organ, PARTS[index].name, is_selected);
-        // The outline is behind everything, so only its label is a target.
-        let target = match organ {
-            Organ::Outline => label.expand(6.0),
-            _ => frame.rect(organ.bounds()).union(label).expand(3.0),
-        };
-        let response = ui
-            .interact(target, ui.scope_id().with(("part", index)), Sense::click())
-            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-        response.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Button,
-                true,
-                is_selected,
-                format!("Show {}, {:.0}%", PARTS[index].name, progress * 100.0),
-            )
-        });
-        if response.has_focus() {
-            painter.rect_stroke(
-                target,
-                6.0,
-                Stroke::new(3.0, MARIGOLD),
-                eframe::egui::StrokeKind::Middle,
-            );
-        }
-        if response.clicked() {
-            clicked = Some(index);
-        }
-    }
-    clicked
-}
-
-/// Draws a part empty, then again in colour below its fill level.
-fn fill(painter: &Painter, frame: Frame, organ: Organ, progress: f64) {
-    let empty = match organ {
-        Organ::Outline => EMPTY_SKIN,
-        _ => EMPTY,
-    };
-    painter.extend(organ.shapes(frame, empty));
-    let bounds = frame.rect(organ.bounds());
-    let level = bounds.bottom() - bounds.height() * progress.clamp(0.0, 1.0) as f32;
-    let below = Rect::from_x_y_ranges(painter.clip_rect().x_range(), level..=bounds.bottom() + 1.0);
-    painter
-        .with_clip_rect(painter.clip_rect().intersect(below))
-        .extend(organ.shapes(frame, MARIGOLD));
-}
-
-/// Returns the area the text covers.
-fn draw_label(painter: &Painter, frame: Frame, organ: Organ, name: &str, selected: bool) -> Rect {
-    let size = 12.5 * frame.scale.max(1.0);
-    let font = if selected {
-        FontId::new(size, bold())
-    } else {
-        FontId::proportional(size)
-    };
-    let (at, align, color) = match organ.label() {
-        Label::Inside(at) => (at, Align2::CENTER_CENTER, GROUND),
-        Label::Beside { at, align, line } => {
-            let [from, to] = line.map(|point| frame.at(point));
-            // The line crosses from the light background onto the dark body.
-            let edge = if matches!(organ, Organ::Outline) {
-                to
+    fn ease_towards(&mut self, ui: &Ui, recovery: &Recovery) {
+        let step = 1.0 - (-ui.input(|input| input.stable_dt) / EASE).exp();
+        let mut moving = false;
+        for (shown, target) in self.shown.iter_mut().zip(recovery.0) {
+            let target = target as f32;
+            *shown += (target - *shown) * step;
+            if (target - *shown).abs() < 0.003 {
+                *shown = target;
             } else {
-                let half = 50.0 * (1.0 - ((line[1].y - 78.0) / 62.0).powi(2)).sqrt() + SKIN_WIDTH;
-                let side = (line[0].x - 150.0).signum();
-                frame.at(pos2(150.0 + side * half, line[1].y))
-            };
-            painter.line_segment([from, edge], Stroke::new(1.0, INK));
-            painter.line_segment([edge, to], Stroke::new(1.0, GROUND));
-            (at, align, INK)
+                moving = true;
+            }
         }
-    };
-    let rect = painter.text(frame.at(at), align, name, font, color);
-    if selected {
-        let y = rect.bottom() + 1.0;
-        painter.line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(2.0, color),
-        );
+        if moving {
+            ui.ctx().request_repaint();
+        }
     }
-    rect
+}
+
+/// A soft light behind the figure, painted across the whole window.
+pub fn backlight(painter: &Painter, center: Pos2, radius: f32) {
+    const STEPS: u32 = 64;
+    const RINGS: u32 = 6;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, GLOW);
+    for ring in 1..=RINGS {
+        let distance = ring as f32 / RINGS as f32;
+        let color = GROUND.lerp_to_gamma(GLOW, (1.0 - distance * distance).powi(2));
+        for step in 0..STEPS {
+            let angle = std::f32::consts::TAU * step as f32 / STEPS as f32;
+            let offset = vec2(angle.cos(), angle.sin()) * radius * distance;
+            mesh.colored_vertex(center + offset, color);
+        }
+    }
+    for step in 0..STEPS {
+        let next = (step + 1) % STEPS;
+        mesh.add_triangle(0, 1 + step, 1 + next);
+        for ring in 0..RINGS - 1 {
+            let [inner, outer] = [ring, ring + 1].map(|ring| 1 + ring * STEPS);
+            mesh.add_triangle(inner + step, outer + step, inner + next);
+            mesh.add_triangle(inner + next, outer + step, outer + next);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// A thin line from the selected part to the words about it.
+fn point_out(painter: &Painter, frame: Frame, index: usize, edge: f32) {
+    let [x, y] = [
+        [486.0, 140.0],
+        [474.0, 240.0],
+        [560.0, 120.0],
+        [486.0, 580.0],
+        [430.0, 690.0],
+        [522.0, 730.0],
+        [588.0, 498.0],
+        [648.0, 456.0],
+    ][index];
+    let from = frame.at(pos2(x, y));
+    painter.line_segment(
+        [from + vec2(5.0, 0.0), pos2(edge, from.y)],
+        Stroke::new(1.0, TEXT.gamma_multiply(0.7)),
+    );
+    painter.circle(from, 4.5, GROUND, Stroke::new(2.0, TEXT));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halving_averages_the_pixels() {
+        let [black, white] = [Color32::BLACK, Color32::WHITE];
+        let image = ColorImage::new([2, 2], vec![black, white, white, black]);
+        let half = halve(&image);
+        assert_eq!(half.resolution(), [1, 1]);
+        assert_eq!(half.pixels(), [Color32::from_gray(128)]);
+    }
+
+    #[test]
+    fn every_part_is_drawn_once() {
+        let mut order = ORDER;
+        order.sort_unstable();
+        assert_eq!(order, std::array::from_fn(|index| index));
+    }
 }
